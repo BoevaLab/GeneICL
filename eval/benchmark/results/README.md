@@ -1,6 +1,15 @@
 # results/
 
-No result files are shipped; this folder is where the runs write them.
+This folder is where the runs write their results. It currently holds the GeneICL v1.1 runs on the 52-task
+benchmark, both inference modes x seeds 0/1/2 (all 260 folds each):
+
+| tag | mode | classification mean AUROC (27 tasks) | regression mean Spearman (25 tasks) |
+|---|---|---|---|
+| `geneicl_s0` / `_s1` / `_s2` | GeneICL (`geneicl_inference=normal`) | 0.754 / 0.750 / 0.750 | 0.546 / 0.544 / 0.545 |
+| `geneicl_fast_s0` / `_s1` / `_s2` | GeneICL-Fast (`geneicl_inference=fast`) | 0.745 / 0.742 / 0.745 | 0.544 / 0.545 / 0.542 |
+
+Means are over tasks of the per-task mean over folds. `slurm/` holds the job script (`geneicl_v1.1.sbatch`, one RTX
+4090, 4 cores, 16 GB per run) and the six job logs. No baseline results and no `main_table.csv` yet.
 
     results/                   the runs read by make_main_table.yaml (GeneICL, in-context FMs, FM probes, tuned classical)
     results/main_table.csv, main_table_extra.csv   make_main_table.py output
