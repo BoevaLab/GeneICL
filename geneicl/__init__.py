@@ -13,19 +13,20 @@ with no training.
 
 Inference (`inference=`), the same for every task:
     "normal" (default)  GeneICL: 6 configurations, PCA whitening exponent {.25, .5, .75} x genes {all, the 5000 of
-                        highest support variance}, each the mean of the plain and the gene-weighted input (after the
-                        per-gene rank encoding, each gene scaled by its support SD over the mean SD, capped at 5). The
-                        configurations are weighted by exp((inner score - best) / (.4 / sqrt(n support rows))), the inner
+                        highest support variance}, each the mean of three input views: standardized, gene-weighted (each
+                        standardized gene scaled by its support SD over the mean SD, capped at 5) and rank-Gauss (each
+                        gene mapped to its support rank-Gauss score, then standardized). The configurations are weighted by exp((inner score - best) / (.4 / sqrt(n support rows))), the inner
                         score being the macro-F1 (classification) / R2 (regression) of a 3-fold cross-validation on the
                         support set; for classification the same inner CV picks the read-out of each configuration
                         (K-way, one-vs-rest or one-vs-one). Nothing is fitted: the CV only chooses how to read the model.
-    "fast"              GeneICL-Fast: the mean of the plain and the gene-weighted input (2 forward passes), K-way
-                        read-out, no inner CV.
+    "fast"              GeneICL-Fast: one forward pass on the standardized input, K-way read-out, no inner CV.
+All query rows of a call go into one forward pass: the model's query context reads a summary of the query set.
 Classification with more than MAX_K (10) classes runs one-vs-rest.
 
 Checkpoints (`ckpt=`): CKPT_CLS (classification) and CKPT_REG (regression and survival) are the defaults (seed 0);
-CKPT_V1 is the v1.0.0 model (one checkpoint for every task), and GeneICL(mode, ckpt=CKPT_V1, inference="fast") is the
-v1.0.0 default (one forward pass).
+CKPT_CLS_V11 / CKPT_REG_V11 are the 1.1.0 models (repository only; there both modes average the plain and the
+gene-weighted rank-encoded input, and queries run in chunks); CKPT_V1 is the v1.0.0 model (one checkpoint for every
+task), and GeneICL(mode, ckpt=CKPT_V1, inference="fast") is the v1.0.0 default (one forward pass).
 
 Survival = GeneICL-Cox with one boosting round at lr=1: GeneICL regresses the support's Cox martingale residuals
 (at a zero score), and the prediction is the log-risk. The Breslow baseline hazard is fit on 5-fold out-of-fold
@@ -41,20 +42,24 @@ import torch
 
 from . import model as M
 
-__all__ = ["GeneICL", "Runner", "CKPT_CLS", "CKPT_REG", "CKPT_V1"]
-__version__ = "1.1.0"
+__all__ = ["GeneICL", "Runner", "CKPT_CLS", "CKPT_REG", "CKPT_CLS_V11", "CKPT_REG_V11", "CKPT_V1"]
+__version__ = "1.2.0"
 
-_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints"   # seed 0 of each is in the package, seeds 1 / 2 in git
-CKPT_CLS = _CKPT_DIR / "C20RFbal_s0.pt"           # classification
-CKPT_REG = _CKPT_DIR / "R20RFs20Yv_s0.pt"         # regression and survival
+_CKPT_DIR = Path(__file__).resolve().parent / "checkpoints"   # the package ships CKPT_CLS, CKPT_REG, CKPT_V1; the rest is in git
+CKPT_CLS = _CKPT_DIR / "GeneICL_clf_0.pt"         # classification
+CKPT_REG = _CKPT_DIR / "GeneICL_reg_0.pt"         # regression and survival
+CKPT_CLS_V11 = _CKPT_DIR / "C20RFbal_s0.pt"       # 1.1.0 classification (repository only)
+CKPT_REG_V11 = _CKPT_DIR / "R20RFs20Yv_s0.pt"     # 1.1.0 regression and survival (repository only)
 CKPT_V1 = _CKPT_DIR / "trm_segmented8_s0.pt"      # v1.0.0: one model for every task
 MODES = ("classification", "regression", "survival")
 INFERENCE = ("normal", "fast")
 
-# A view is (PCA whitening exponent, top-n genes by support variance, gene-weight power); None keeps the model's
-# setting / all genes / no weights. A configuration is a list of views whose outputs are averaged.
-BASE = (None, None, None)
-FAST = [BASE, (None, None, 1.0)]         # GeneICL-Fast: plain + gene-weighted input; normal: FAST ...
+# A view is (PCA whitening exponent, top-n genes by support variance, gene-weight power, rank-Gauss input); None /
+# False keeps the model's setting / all genes / no weights / the plain input. A configuration is a list of views whose
+# outputs are averaged.
+BASE = (None, None, None, False)
+VIEWS = [BASE, (None, None, 1.0, False), (None, None, None, True)]   # query-context checkpoints: std, gw, rg ...
+FAST = [BASE, (None, None, 1.0, False)]  # 1.1.0 checkpoints: plain + gene-weighted input; normal: the views ...
 WHITEN = (0.25, 0.5, 0.75)               # ... under every whitening exponent (model.PCA_WHITEN) ...
 HVG = (None, 5000)                       # ... x genes: all, the 5000 of highest support variance
 SOFT_C = 0.4                             # configuration weights exp((inner score - best) / (SOFT_C / sqrt(n support rows)))
@@ -120,8 +125,13 @@ class Runner:
         self.inference = inference
         self.model = M.load_ckpt(ckpt, self.device)
         self._cuda = self.device.startswith("cuda")                  # bf16 autocast on GPU; plain float on CPU
-        # gene weights act after the rank encoding only: on a z-score model (CKPT_V1) that view equals the plain one
-        self._fast = FAST if self.model.feat_transform == "rank_gauss" else [BASE]
+        # _views: the views averaged in every normal configuration (and the fallback without inner CV); _fast: fast mode
+        if self.model.query_ctx:                                     # GeneICL_clf / GeneICL_reg (1.2.0)
+            self._views, self._fast = VIEWS, [BASE]
+        elif self.model.feat_transform == "rank_gauss":              # C20RFbal / R20RFs20Yv (1.1.0)
+            self._views = self._fast = FAST
+        else:                                                        # trm_segmented8 (v1.0.0): no input views
+            self._views = self._fast = [BASE]
 
     @staticmethod
     def _prep(X):
@@ -133,33 +143,36 @@ class Runner:
         if self.inference == "fast":
             return [self._fast]
         hvg = [h for h in HVG if h is None or h < n_genes]           # the top n of n genes or fewer = all genes
-        return [[(w, h, gw) for _, _, gw in self._fast] for w in WHITEN for h in hvg]
+        return [[(w, h, gw, rg) for _, _, gw, rg in self._views] for w in WHITEN for h in hvg]
 
     def _run(self, Xtr, y_sup, Xte, is_cls, view=BASE):
-        """Support + one query chunk per forward, under one view -> (n_test, out_dim)."""
-        whiten, hvg, gw = view
+        """Support + one query chunk per forward (all queries at once with query context), under one view ->
+        (n_test, out_dim)."""
+        whiten, hvg, gw, rg = view
         if hvg is not None:
             var = np.nan_to_num(np.nanvar(Xtr, axis=0), nan=-1.0)
             g = np.sort(np.argsort(-var, kind="stable")[:hvg])
             Xtr, Xte = self._prep(Xtr[:, g]), self._prep(Xte[:, g])
         amp = torch.autocast(device_type="cuda", dtype=torch.bfloat16) if self._cuda else contextlib.nullcontext()
         # set on the shared model / module and restored below, so not safe for concurrent calls
-        old = M.PCA_WHITEN, getattr(self.model, "gene_w_pow", None)
+        old = M.PCA_WHITEN, getattr(self.model, "gene_w_pow", None), getattr(self.model, "rank_gauss_x", False)
         if whiten is not None:
             M.PCA_WHITEN = float(whiten)
         if gw is not None:
             self.model.gene_w_pow = float(gw)
+        self.model.rank_gauss_x = rg
+        chunk = max(len(Xte), 1) if self.model.query_ctx else self.query_chunk   # chunks would split the query context
         try:
             preds = []
             yt = torch.tensor(y_sup, dtype=torch.float32, device=self.device)[None]
-            for s in range(0, len(Xte), self.query_chunk):
-                X = np.concatenate([Xtr, Xte[s:s + self.query_chunk]], axis=0)
+            for s in range(0, len(Xte), chunk):
+                X = np.concatenate([Xtr, Xte[s:s + chunk]], axis=0)
                 Xt = torch.tensor(X, dtype=torch.float32, device=self.device)[None]
                 with torch.no_grad(), amp:
                     out = self.model(Xt, yt, is_cls=is_cls).float()
                 preds.append(out[0].cpu().numpy())
         finally:
-            M.PCA_WHITEN, self.model.gene_w_pow = old
+            M.PCA_WHITEN, self.model.gene_w_pow, self.model.rank_gauss_x = old
         return np.concatenate(preds)
 
     def predict_fold(self, Xtr, ytr, Xte):
@@ -168,7 +181,7 @@ class Runner:
         Xs, Xq = self._prep(Xtr), self._prep(Xte)
         cfgs = self._configs(Xtr.shape[1])
         if len(cfgs) == 1 or len(ytr) < 6:                           # < 6 rows: no 3 inner folds of >= 2 rows
-            return self._reg(cfgs[0] if len(cfgs) == 1 else self._fast, Xs, ytr, Xq)
+            return self._reg(cfgs[0] if len(cfgs) == 1 else self._views, Xs, ytr, Xq)
         folds = _kfold(len(ytr), 3)
         s = np.array([np.nanmean([_r2(ytr[iva], self._reg(cfg, self._prep(Xs[itr]), ytr[itr], self._prep(Xs[iva])))
                                   for itr, iva in folds]) for cfg in cfgs])
@@ -193,7 +206,7 @@ class Runner:
         cfgs = self._configs(Xtr.shape[1])
         sc = self._inner_f1(cfgs, cands, Xtr, y_int, K) if len(cfgs) > 1 or len(cands) > 1 else None
         if sc is None:                                               # nothing to choose, or every inner fold lost a class
-            cfg = cfgs[0] if len(cfgs) == 1 else self._fast
+            cfg = cfgs[0] if len(cfgs) == 1 else self._views
             return self._decode(cands[0], cfg, Xtr, y_int, Xte, K), classes
         best = sc.argmax(1)                                          # read-out per configuration (ties -> the first)
         s = sc[np.arange(len(cfgs)), best]

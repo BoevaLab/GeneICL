@@ -22,8 +22,8 @@ pip install geneicl
 python -m geneicl                # self-check: runs every task in both inference modes on synthetic data
 ```
 
-The seed-0 checkpoints (25 MB each) ship inside the package; seeds 1 and 2 are in this repository
-(`geneicl/checkpoints/`). `eval/` data needs `git lfs pull` but the library does not.
+The seed-0 default checkpoints and the v1.0.0 checkpoint ship inside the package; seeds 1 and 2 and
+the 1.1.0 checkpoints are in this repository (`geneicl/checkpoints/`). `eval/` data needs `git lfs pull` but the library does not.
 
 ## Usage
 
@@ -44,7 +44,7 @@ cox = GeneICL(mode="survival").fit(X_train, time, event=event)
 cox.predict(X_test)                          # Cox risk score (higher = shorter survival)
 cox.predict_survival_function(X_test)        # (n_test, len(cox.times_)): S(t) at cox.times_
 
-fast = GeneICL(mode="classification", inference="fast")   # GeneICL-Fast: 2 forward passes, no inner CV
+fast = GeneICL(mode="classification", inference="fast")   # GeneICL-Fast: 1 forward pass, no inner CV
 ```
 
 `X` is samples x genes in log1p-CPM. The training and test rows must share the same columns; any gene set works,
@@ -53,22 +53,27 @@ since the model encodes and PCA-reduces every task itself. `fit` only stores the
 
 **Inference** (`inference=`, same for every task):
 - `"normal"` (default, **GeneICL**): the model reads the task under 6 input configurations (PCA whitening
-  strength x all genes / the 5000 most variable ones), each the mean of the plain and a gene-weighted input, and
+  strength x all genes / the 5000 most variable ones), each the mean of three input views (standardized,
+  gene-weighted and rank-Gauss), and
   weights them by a 3-fold cross-validation on the support set (macro-F1 for classification, R² for regression).
   For classification the same inner CV picks how to read out the classes (all classes at once, one-vs-rest or
   one-vs-one). Nothing is trained; the inner CV only chooses how to read the frozen model.
-- `"fast"` (**GeneICL-Fast**): the mean of the plain and the gene-weighted input, 2 forward passes, no inner CV.
-  GeneICL-Fast is about 30 times faster and slightly less accurate (see the results in `CHANGELOG.md`).
+- `"fast"` (**GeneICL-Fast**): one forward pass on the standardized input, no inner CV. Much faster and slightly
+  less accurate.
+
+All query rows of a `predict` call go into one forward pass: the model reads a summary of the query set (query
+context), so a query row's prediction can depend on the other query rows.
 
 **Checkpoints** (`ckpt=`): the default is `geneicl.CKPT_CLS` (classification) or `geneicl.CKPT_REG` (regression and
-survival), seed 0. Seeds 1 and 2 are next to them in the repository, and `geneicl.CKPT_V1` is the v1.0.0 model:
+survival), seed 0. Seeds 1 and 2 are next to them in the repository, `geneicl.CKPT_CLS_V11` /
+`geneicl.CKPT_REG_V11` are the 1.1.0 models (repository only), and `geneicl.CKPT_V1` is the v1.0.0 model:
 `GeneICL(mode, ckpt=geneicl.CKPT_V1, inference="fast")` reproduces the v1.0.0 default. `device=` defaults to CUDA
 if available.
 
 For survival, GeneICL regresses the support's Cox martingale residuals in context and the prediction is
 the log-risk. The Breslow baseline hazard is fit on 5-fold out-of-fold scores of the support set.
 
-Lower level: `geneicl.Runner` runs one checkpoint in context (support + query chunks per forward, bf16 on GPU) in
+Lower level: `geneicl.Runner` runs one checkpoint in context (support + all queries per forward, bf16 on GPU) in
 either inference mode and is what both `GeneICL` and the benchmark use; `geneicl.model.load_ckpt` rebuilds the
 network from a checkpoint.
 
@@ -100,7 +105,7 @@ quickstart.ipynb    # example notebook: classification, regression and survival
 geneicl/
   __init__.py       # the API: GeneICL(mode=classification|regression|survival, inference=normal|fast).fit / predict, and Runner
   model.py          # the GeneICL network + load_ckpt (rebuild a checkpoint from its saved `arch`)
-  checkpoints/      # classification (C20RFbal), regression (R20RFs20Yv) and v1.0.0 (trm_segmented8) checkpoints, seeds 0/1/2
+  checkpoints/      # classification (GeneICL_clf) and regression (GeneICL_reg), seeds 0/1/2; 1.1.0 (C20RFbal, R20RFs20Yv); v1.0.0 (trm_segmented8_s0)
 eval/               # manuscript reproduction (not part of the package)
   data/             # frozen task suites: benchmark/ (52 tasks) and non_benchmark/ (6 tasks)
   benchmark/        # benchmark harness, baselines and the results table script (results/ is written by the runs)

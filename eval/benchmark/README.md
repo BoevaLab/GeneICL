@@ -15,17 +15,17 @@ classification (auto-selected per task).
 
 | key | default | role |
 |---|---|---|
-| `geneicl_inference` | `normal` | `normal` (GeneICL: 6 input configurations weighted by an inner CV on the support set) or `fast` (GeneICL-Fast: plain + gene-weighted input, no inner CV); see `geneicl/__init__.py` |
-| `geneicl_ckpt_cls` | `../../geneicl/checkpoints/C20RFbal_s0.pt` | checkpoint for the classification tasks |
-| `geneicl_ckpt_reg` | `../../geneicl/checkpoints/R20RFs20Yv_s0.pt` | checkpoint for the regression tasks |
+| `geneicl_inference` | `normal` | `normal` (GeneICL: 6 input configurations weighted by an inner CV on the support set) or `fast` (GeneICL-Fast: one forward pass, no inner CV); see `geneicl/__init__.py` |
+| `geneicl_ckpt_cls` | `../../geneicl/checkpoints/GeneICL_clf_0.pt` | checkpoint for the classification tasks |
+| `geneicl_ckpt_reg` | `../../geneicl/checkpoints/GeneICL_reg_0.pt` | checkpoint for the regression tasks |
 | `geneicl_ckpt` | off | one checkpoint for every task (overrides both), e.g. the v1.0.0 `trm_segmented8_s0.pt` |
-| `query_chunk` | 256 | test rows per forward pass |
+| `query_chunk` | 256 | test rows per forward pass (query-context checkpoints: all of them) |
 
 The reported configuration is 3 seeds x {normal, fast} = 6 GPU jobs, each over the whole suite ->
 `results/geneicl_s<seed>_<task_type>.csv` (`out=results/geneicl_s<seed>`) and
 `results/geneicl_fast_s<seed>_<task_type>.csv` (`geneicl_inference=fast out=results/geneicl_fast_s<seed>`), seed
-`<seed>` = `geneicl_ckpt_cls=../../geneicl/checkpoints/C20RFbal_s<seed>.pt
-geneicl_ckpt_reg=../../geneicl/checkpoints/R20RFs20Yv_s<seed>.pt`. The paper's numbers (v1.0.0, `trm_segmented8`,
+`<seed>` = `geneicl_ckpt_cls=../../geneicl/checkpoints/GeneICL_clf_<seed>.pt
+geneicl_ckpt_reg=../../geneicl/checkpoints/GeneICL_reg_<seed>.pt`. The shipped `results/` are the 1.1.0 runs (`C20RFbal_s<seed>` / `R20RFs20Yv_s<seed>`). The paper's numbers (v1.0.0, `trm_segmented8`,
 plain and test-time ensembled) are reproduced by the `v1.0.0` tag of this repository.
 
 **Classical baselines** (`en`, `rf`, `catboost`, `lightgbm`, `mlp`), always tuned: every model on the PCA-90%
