@@ -3,10 +3,10 @@
 
 Scores GeneICL in-context on RAW genes (the model does its own per-fold gene encoding + internal PCA), with the
 classification checkpoint on classification tasks and the regression checkpoint on regression tasks
-(geneicl/checkpoints/C20RFbal_s*.pt / R20RFs20Yv_s*.pt; geneicl_ckpt= scores one checkpoint on every task, e.g. the
+(geneicl/checkpoints/GeneICL_clf_*.pt / GeneICL_reg_*.pt; geneicl_ckpt= scores one checkpoint on every task, e.g. the
 v1.0.0 trm_segmented8_s*.pt). Inference (geneicl_inference, see geneicl/__init__.py):
     normal   GeneICL (default): 6 input configurations weighted by an inner CV on the support set
-    fast     GeneICL-Fast: plain + gene-weighted input, no inner CV
+    fast     GeneICL-Fast: one forward pass, no inner CV
 
 One run scores the whole suite (regression and classification tasks). Per fold it records the metric panel
 (clf: auroc/auprc/f1/balanced_accuracy/accuracy/mcc/nll/brier/ece; reg: pearson/spearman/r2/mape) in
@@ -15,7 +15,7 @@ offline: `<out>_regression.oof.csv` (regression per-sample preds -> pooled-OOF R
 `<out>_classification.clfoof.npz` (classification per-sample class probabilities). Aggregate with
 pooled_oof_table.py.
 
-    python benchmark.py model=geneicl out=results/geneicl_s0      # seed 1: geneicl_ckpt_cls=../../geneicl/checkpoints/C20RFbal_s1.pt geneicl_ckpt_reg=../../geneicl/checkpoints/R20RFs20Yv_s1.pt
+    python benchmark.py model=geneicl out=results/geneicl_s0      # seed 1: geneicl_ckpt_cls=../../geneicl/checkpoints/GeneICL_clf_1.pt geneicl_ckpt_reg=../../geneicl/checkpoints/GeneICL_reg_1.pt
     # GeneICL-Fast: add geneicl_inference=fast; v1.0.0: geneicl_ckpt=../../geneicl/checkpoints/trm_segmented8_s0.pt geneicl_inference=fast
     # classical baselines (en|rf|catboost|lightgbm|mlp; always tuned on the PCA-90% input): python benchmark.py model=catboost
     # in-context FM competitors (tabpfn|tabpfn_api|tabicl|tabdpt|limix|tabfm; PCA-95% front-end, no tuning; GPU): python benchmark.py model=tabdpt
@@ -52,8 +52,8 @@ from sklearn.preprocessing import StandardScaler
 HERE = Path(__file__).resolve().parent
 DEFAULT_DATA = HERE.parent / "data" / "benchmark"     # the frozen benchmark: eval/data/benchmark
 GENEICL_REPO = HERE.parents[1]                         # repo root: the geneicl/ package lives here
-GENEICL_DEFAULT_CKPT = {"classification": GENEICL_REPO / "geneicl" / "checkpoints" / "C20RFbal_s0.pt",   # GeneICL, seed 0
-                        "regression": GENEICL_REPO / "geneicl" / "checkpoints" / "R20RFs20Yv_s0.pt"}
+GENEICL_DEFAULT_CKPT = {"classification": GENEICL_REPO / "geneicl" / "checkpoints" / "GeneICL_clf_0.pt",   # GeneICL, seed 0
+                        "regression": GENEICL_REPO / "geneicl" / "checkpoints" / "GeneICL_reg_0.pt"}
 # In-context FMs (no tuning). All consume the same PCA(95% var) front-end as the sklearn baselines.
 WEIGHTS = HERE / "weights"                             # FM checkpoints (see weights/README.md)
 # LimiX has no pip package; its code is imported from a clone via sys.path:
@@ -745,10 +745,10 @@ CONFIG = {                        # defaults; override on the CLI as key=value (
     "seed": 42,
     # GeneICL (model=geneicl): in-context on RAW genes (no shared PCA). GPU.
     "geneicl_inference": "normal",  # normal (GeneICL) | fast (GeneICL-Fast), see geneicl/__init__.py
-    "geneicl_ckpt_cls": None,     # None -> ../../geneicl/checkpoints/C20RFbal_s0.pt (classification tasks)
-    "geneicl_ckpt_reg": None,     # None -> ../../geneicl/checkpoints/R20RFs20Yv_s0.pt (regression tasks)
+    "geneicl_ckpt_cls": None,     # None -> ../../geneicl/checkpoints/GeneICL_clf_0.pt (classification tasks)
+    "geneicl_ckpt_reg": None,     # None -> ../../geneicl/checkpoints/GeneICL_reg_0.pt (regression tasks)
     "geneicl_ckpt": None,         # one checkpoint for every task (overrides both), e.g. the v1.0.0 trm_segmented8_s0.pt
-    "query_chunk": 256,           # predict geneicl test rows in chunks
+    "query_chunk": 256,           # predict geneicl test rows in chunks (not for query-context checkpoints)
     "emb_dir": None,              # frozen-FM embedding dir (<dataset>.npz with emb, obs_names) for the embedding models
 }
 ConfigStore.instance().store(name="benchmark", node=CONFIG)

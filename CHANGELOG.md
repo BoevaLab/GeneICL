@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.2.0 (2026-12-21)
+
+After the ICLR peer review, we addressed the reviewers comments and updated the default checkpoints (updated preprint), one for classification and one for regression and survival, with query context. The URL of the preprint will change in the following days, after we update it.
+
+### Added
+- Checkpoints `GeneICL_clf_{0,1,2}` (classification) and `GeneICL_reg_{0,1,2}` (regression and survival): Models with
+  query-context attention in the encoder block, through which the query rows see the query set distribution
+  (the support encoding never depends on it). `model.query_ctx = False` turns it off at inference.
+
+### Changed
+- `CKPT_CLS` / `CKPT_REG` (the defaults) are `GeneICL_clf_0` / `GeneICL_reg_0`.
+- On the new checkpoints, `inference="normal"` (**GeneICL**) averages three input views per configuration
+  (standardized, gene-weighted, rank-Gauss) instead of two. `inference="fast"` (**GeneICL-Fast**) is one forward
+  pass on the standardized input. The 1.1.0 and v1.0.0 checkpoints keep their inference settings.
+- The pip package now ships `GeneICL_clf_0`, `GeneICL_reg_0` and `trm_segmented8_s0`. The benchmark's default
+  checkpoints are the new ones.
+
+### Removed
+- `trm_segmented8_s1` / `_s2` (v1.0.0 seeds 1 and 2): use the `v1.0.0` tag. The reason are PyPI's file-size limit.
+
 ## 1.1.0 (2026-10-30)
 
 New checkpoints, one for classification and one for regression and survival, and two inference modes: **GeneICL** (the default) and **GeneICL-Fast**. GeneICL improves on v1.0.0 in our benchmarks and GeneICL-Fast keeps most of the gain while being about 30 times faster. 

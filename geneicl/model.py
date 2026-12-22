@@ -145,6 +145,24 @@ class InducedTransformerBlock(TableAttnBase): # Bottleneck attention in the colu
         return self.tfm2(q, kv, q_max_idx=q_max_idx)
 
 
+class QueryContextBlock(TableAttnBase):
+    """Query-set context in the column axis (transductive, GeneICL_clf / GeneICL_reg): n_inducing vectors summarize
+    the query rows of each column (tfm1: inducing <- queries), then every query row reads that summary (tfm2,
+    residual). Support rows pass unchanged, so the support encoding never depends on the query set, and query rows see
+    each other only through the permutation-invariant summary."""
+    def __init__(self, embed_dim, num_heads, n_inducing):
+        super().__init__()
+        self.tfm1 = TransformerBlock(embed_dim=embed_dim, num_heads=num_heads, ssmax=True, use_mlp=False)
+        self.tfm2 = TransformerBlock(embed_dim=embed_dim, num_heads=num_heads, use_mlp=False)
+        nn.init.zeros_(self.tfm2.out_proj.weight); nn.init.zeros_(self.tfm2.out_proj.bias)
+        self.inducing_vectors = nn.Parameter(0.02 * torch.randn(1, n_inducing, embed_dim))
+
+    def forward(self, q, kv=None, n_train=0):
+        qry = q[:, n_train:]
+        summary = self.tfm1(self.inducing_vectors.expand(q.shape[0], -1, -1), qry)
+        return torch.cat([q[:, :n_train], self.tfm2(qry, summary)], 1)
+
+
 class BottleneckRowBlock(nn.Module): # Same bottleneck attention but also over the row axis
     """CLS-bottleneck row attention: CLS<-[CLS+genes], then genes<-CLS.
     For full self-attention over all tokens (full_attn ablation) use a plain TransformerBlock instead."""
@@ -166,8 +184,12 @@ class GeneICL(nn.Module):
     is_cls=False -> regression preds; is_cls=True -> class logits; is_cls=(B,) tensor (training) -> per-item labels.
     enc_mode: "bottleneck" (GeneICL) or "full" (full row attention, ablation).
     pca_var: the model reads per-dataset PCs covering this fraction of the support set's variance.
-    feat_transform: per-gene encoding before the PCA, "zscore" (trm_segmented8) or "rank_gauss" (ecdf_transform;
-    C20RFbal, R20RFs20Yv).
+    feat_transform: per-gene encoding before the PCA, "zscore" (trm_segmented8, GeneICL_clf / GeneICL_reg) or
+    "rank_gauss" (ecdf_transform; C20RFbal, R20RFs20Yv).
+    n_qctx > 0 adds n_qctx query-context tokens per encoder block (QueryContextBlock; GeneICL_clf / GeneICL_reg).
+    `model.query_ctx = False` turns them off at inference: every query row is then predicted from the support alone.
+    task ("clf" / "reg"): a task-specific checkpoint; only that task's label embeddings and output head are built.
+    None (trm_segmented8, or a full 1.1.0 state dict) builds both.
     n_fourier > 0 adds learned Fourier features of the PC scores (FourierEmbed, init std fourier_sigma).
     y_enc (continuous labels): "rank" = Gaussian rank scores only (argsort ranks, as in trm_segmented8); "rank_value" =
     midrank Gaussian scores plus the support-standardized value itself (clamped to +-10) through a second linear map,
@@ -176,8 +198,9 @@ class GeneICL(nn.Module):
     def __init__(self, n_genes=20021, embed_dim=128, n_blocks=3, nhead=8, n_think_rows=8,
                  n_cls_cols=4, n_cls_rows=4, loop_iters=8, enc_mode="bottleneck",
                  max_k=MAX_K, pca_var=0.9, enc_cls_ffn=True, feat_transform="zscore", n_fourier=0,
-                 fourier_sigma=1.0, y_enc="rank"):
+                 fourier_sigma=1.0, y_enc="rank", n_qctx=0, task=None):
         super().__init__()
+        self.task = task
         assert enc_mode in ("bottleneck", "full"), enc_mode
         assert n_think_rows > 0, "the recurrent ICL stage needs n_think_rows > 0 (the thinking workspace)"
         assert 0 < pca_var <= 1, pca_var
@@ -190,11 +213,15 @@ class GeneICL(nn.Module):
 
         self.x_embed = nn.Linear(2, embed_dim)
         # Dual label pathways: classification uses an Embedding (one freely-placed vector per class);
-        # regression uses a Linear on the rank-gaussified scalar.
-        self.y_embed_in_cls  = nn.Embedding(max_k, embed_dim)
-        self.y_embed_icl_cls = nn.Embedding(max_k, icl_dim)
-        self.y_embed_in_num  = nn.Linear(1, embed_dim)
-        self.y_embed_icl_num = nn.Linear(1, icl_dim)
+        # regression uses a Linear on the rank-gaussified scalar. A task-specific model builds only its own.
+        assert task in (None, "clf", "reg"), task
+        has_cls, has_num = task != "reg", task != "clf"
+        if has_cls:
+            self.y_embed_in_cls  = nn.Embedding(max_k, embed_dim)
+            self.y_embed_icl_cls = nn.Embedding(max_k, icl_dim)
+        if has_num:
+            self.y_embed_in_num  = nn.Linear(1, embed_dim)
+            self.y_embed_icl_num = nn.Linear(1, icl_dim)
 
         def _row_block():
             if enc_mode == "full":
@@ -205,32 +232,50 @@ class GeneICL(nn.Module):
             InducedTransformerBlock(embed_dim, nhead, n_inducing=n_cls_rows, ssmax=True) for _ in range(n_blocks)])
         self.row_blocks = nn.ModuleList([_row_block() for _ in range(n_blocks)])
 
-        # loop_layers and trm_continue_head (below) are never run. They are part of the released checkpoints, and
-        # constructing them draws from the RNG, so removing them would change the seeded initialization.
-        self.loop_layers = nn.ModuleList([TransformerBlock(icl_dim, nhead, ssmax=True)])
         self.loop_iters = loop_iters     # recurrence depth of the ICL stage
 
         self.cls_tokens = nn.Parameter(0.02 * torch.randn(1, 1, n_cls_cols, embed_dim))
         self.thinking_rows = nn.Parameter(0.02 * torch.randn(1, n_think_rows, icl_dim))
         self.row_ln = nn.RMSNorm(embed_dim)
         self.out_ln = nn.RMSNorm(icl_dim)
-        self.out_mlp     = get_mlp(icl_dim, icl_dim * 2, 1)             # regression: scalar
-        self.out_mlp_cls = get_mlp(icl_dim, icl_dim * 2, max_k)        # classification: MAX_K logits
+        if has_num:
+            self.out_mlp     = get_mlp(icl_dim, icl_dim * 2, 1)         # regression: scalar
+        if has_cls:
+            self.out_mlp_cls = get_mlp(icl_dim, icl_dim * 2, max_k)    # classification: MAX_K logits
 
         # Recurrent ICL stage: one post-norm block applied at every recurrence step, with the encoded problem kept
         # as fixed evidence E and a separate hidden state H.
         self._n_think = n_think_rows
         self.eqr_block = PostNormICLBlock(icl_dim, nhead, ssmax=True, use_mlp=True)
-        self.trm_continue_head = nn.Linear(icl_dim, 1)   # unused, see loop_layers above
-        nn.init.zeros_(self.trm_continue_head.weight); nn.init.constant_(self.trm_continue_head.bias, 5.0)
         # optional learned Fourier features of the PC scores; built last so the seeded init of everything above
         # matches the trm_segmented8 checkpoints
         self.fourier = FourierEmbed(n_fourier, embed_dim, fourier_sigma) if n_fourier > 0 else None
         # optional rank + value label encoding, also built last (the seeded init of everything above is unchanged)
         assert y_enc in ("rank", "rank_value"), y_enc
         self.y_enc = y_enc
-        if y_enc == "rank_value":
+        if y_enc == "rank_value" and has_num:
             self.y_val_in, self.y_val_icl = nn.Linear(1, embed_dim), nn.Linear(1, icl_dim)
+        # optional query-set context, one block per encoder block, also built last
+        self.query_ctx = n_qctx > 0       # inference-time switch: False skips the query context
+        if n_qctx > 0:
+            self.qctx_blocks = nn.ModuleList([QueryContextBlock(embed_dim, nhead, n_qctx) for _ in range(n_blocks)])
+
+    @staticmethod
+    def _rank_gauss_genes(x, n_fit):
+        """Per-gene rank-Gauss of x (B, R, G) fitted on the n_fit support rows (the `rg` input view of the z-score
+        checkpoints). A row's value v is ranked among the OTHER support rows (n_o = n_fit - 1 for a support row,
+        n_fit for a query row): 0-based mid-rank m = #others < v + #others == v / 2, score Phi^-1((m + 0.5) / (n_o + 1)).
+        Query rows are placed by the support's empirical CDF, so no query statistics enter."""
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            xf = x.float().transpose(1, 2).contiguous()                # (B, G, R)
+            ref = xf[..., :n_fit].sort(-1).values.contiguous()         # (B, G, n_fit)
+            lo = torch.searchsorted(ref, xf, right=False).float()      # #support < v
+            hi = torch.searchsorted(ref, xf, right=True).float()       # #support <= v
+            is_sup = torch.zeros(xf.shape[-1], device=xf.device)
+            is_sup[:n_fit] = 1.0                                       # a support row is one of its own ties
+            u = (lo + (hi - lo - is_sup) / 2.0 + 0.5) / (n_fit - is_sup + 1.0)
+            z = torch.erfinv(2.0 * u - 1.0) * math.sqrt(2.0)
+        return z.transpose(1, 2).to(x.dtype)
 
     # ── label embedding routing ───────────────────────────────────────────────────────────────────
     def _y_emb(self, y, is_cls, cls_layer, num_layer, val_layer=None):
@@ -251,10 +296,12 @@ class GeneICL(nn.Module):
         return torch.where(is_cls[:, None, None], classes, numeric)
 
     def _y_in(self, y, is_cls):
-        return self._y_emb(y, is_cls, self.y_embed_in_cls, self.y_embed_in_num, getattr(self, "y_val_in", None))
+        return self._y_emb(y, is_cls, getattr(self, "y_embed_in_cls", None), getattr(self, "y_embed_in_num", None),
+                           getattr(self, "y_val_in", None))
 
     def _y_icl(self, y, is_cls):
-        return self._y_emb(y, is_cls, self.y_embed_icl_cls, self.y_embed_icl_num, getattr(self, "y_val_icl", None))
+        return self._y_emb(y, is_cls, getattr(self, "y_embed_icl_cls", None), getattr(self, "y_embed_icl_num", None),
+                           getattr(self, "y_val_icl", None))
 
     def _head(self, emb, n_skip, is_cls):
         feat = self.out_ln(emb[:, n_skip:])
@@ -312,6 +359,8 @@ class GeneICL(nn.Module):
                 return_enc: bool = False, pca_fit_n: int = None) -> torch.Tensor:
         """is_cls=False -> regression preds (B, n_query, 1); True -> class logits (B, n_query, MAX_K).
         return_enc=True returns the encoded ICL evidence rows (used by encode_evidence; is_cls may be a (B,) tensor)."""
+        if self.task is not None and isinstance(is_cls, bool) and is_cls != (self.task == "clf"):
+            raise ValueError(f"this is a {self.task} checkpoint, called with is_cls={is_cls}")
         n_batch, n_rows, n_cols = x.shape
         n_train = y.shape[1]
         n_fit = n_train if pca_fit_n is None else int(pca_fit_n)   # PCA/standardization FIT rows (default = support)
@@ -322,8 +371,17 @@ class GeneICL(nn.Module):
         mean = torch.nan_to_num(torch.nanmean(x[:, :n_fit], dim=1, keepdim=True))
         x = torch.where(mask, mean.expand_as(x), x)
         if self.feat_transform == "zscore":
+            if getattr(self, "rank_gauss_x", False):   # inference-time rank-Gauss input view (geneicl.Runner), then z-score
+                x = self._rank_gauss_genes(x, n_fit)
+                mean = x[:, :n_fit].mean(dim=1, keepdim=True)
             std = x[:, :n_fit].std(dim=1, unbiased=False, keepdim=True) + 1e-8
             x = ((x - mean) / std).clamp(-10.0, 10.0)
+            gp = getattr(self, "gene_w_pow", None)
+            if gp:  # inference-time gene weights (geneicl.Runner): gene support sd / the mean sd over genes, cap 5
+                sd = std - 1e-8
+                pos = sd > 0
+                w = (sd / ((sd * pos).sum(-1, keepdim=True) / pos.sum(-1, keepdim=True).clamp_min(1))).clamp(max=5.0)
+                x = (x.float() * w ** float(gp)).to(x.dtype)
         else:   # per-gene ECDF against the support rows (no re-standardization: tie-heavy genes keep low variance)
             gp = getattr(self, "gene_w_pow", None)
             if gp:  # inference-time gene weights (geneicl.Runner): support sd of the ECDF input / its mean
@@ -341,7 +399,10 @@ class GeneICL(nn.Module):
             tr_mean = x32[:, :n_fit].mean(1, keepdim=True)
             centered = x32[:, :n_fit] - tr_mean
             gram = centered @ centered.transpose(-1, -2)          # (B, n_fit, n_fit)
-            eigenvalues, eigenvectors = torch.linalg.eigh(gram)
+            try:
+                eigenvalues, eigenvectors = torch.linalg.eigh(gram)
+            except torch.linalg.LinAlgError:   # ill-conditioned (e.g. rank-Gauss ties): fp64
+                eigenvalues, eigenvectors = (t.float() for t in torch.linalg.eigh(gram.double()))
             eigenvalues = eigenvalues.flip(-1).clamp_min(0); eigenvectors = eigenvectors.flip(-1)
             cumvar = eigenvalues.cumsum(-1) / eigenvalues.sum(-1, keepdim=True).clamp_min(1e-12)
             # one PC count for the whole batch (the max over tasks): tensors stay rectangular, but the task with
@@ -367,10 +428,12 @@ class GeneICL(nn.Module):
         # --- alternating col / row encoder blocks (CLS-bottleneck attention)
         cls = self.cls_tokens.expand(n_batch, n_rows, -1, -1)
         emb = torch.cat([cls, emb], dim=2)                          # emb^0 (B, R, C, D)
-        for col_block, row_block in zip(self.col_blocks, self.row_blocks):
+        for i, (col_block, row_block) in enumerate(zip(self.col_blocks, self.row_blocks)):
             # only support rows are written into the inducing summary, so query rows can read it but never
             # influence each other or the support (no leakage across query rows)
             genes = col_block.col_attn(emb[:, :, self.n_cls_cols:], kv_max_idx=n_train)
+            if self.query_ctx and n_rows > n_train:   # query rows read a summary of the query set
+                genes = self.qctx_blocks[i].col_attn(genes, n_train=n_train)
             emb = torch.cat([emb[:, :, :self.n_cls_cols], genes], dim=2)
             emb = row_block.row_attn(emb)
 
@@ -384,6 +447,13 @@ class GeneICL(nn.Module):
         return self._recurrent_icl(emb, n_train, is_cls)
 
 
+# State-dict entries that inference never runs: the looped ICL block and continue head (kept in the training
+# checkpoints only for the seeded initialization) and, in a task-specific checkpoint, the other task's label / output layers.
+DEAD = ("loop_layers.", "trm_continue_head.")
+DEAD_TASK = {"clf": ("y_embed_in_num.", "y_embed_icl_num.", "y_val_in.", "y_val_icl.", "out_mlp."),
+             "reg": ("y_embed_in_cls.", "y_embed_icl_cls.", "out_mlp_cls.")}
+
+
 def load_ckpt(path, device="cpu"):
     """Rebuild the model from a checkpoint's saved `arch` (keys the constructor does not take, e.g. training
     metadata, are ignored) and load its weights strictly. Resolves the class via the module global, so a
@@ -391,6 +461,10 @@ def load_ckpt(path, device="cpu"):
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     cls = globals()["GeneICL"]
     accepted = inspect.signature(cls.__init__).parameters
-    model = cls(**{k: v for k, v in ckpt["arch"].items() if k in accepted})
-    model.load_state_dict(ckpt["model"])
+    arch = {k: v for k, v in ckpt["arch"].items() if k in accepted}
+    if not any(k.startswith("qctx_blocks.") for k in ckpt["model"]):
+        arch["n_qctx"] = 0                 # C20RFbal / R20RFs20Yv record n_qctx but were trained without query context
+    model = cls(**arch)
+    dead = DEAD + DEAD_TASK.get(arch.get("task"), ())      # full training state dicts load too: drop what never runs
+    model.load_state_dict({k: v for k, v in ckpt["model"].items() if not k.startswith(dead)})
     return model.to(device).eval()

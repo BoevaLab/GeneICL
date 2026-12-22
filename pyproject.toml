@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "geneicl"
-version = "1.1.0"
+version = "1.2.0"
 description = "In-context learning for bulk gene expression: classification, regression and survival"
 readme = "README.md"
 license = "MIT"
@@ -16,5 +16,5 @@ dependencies = ["torch>=2.4", "numpy"]   # torch 2.4: nn.RMSNorm
 packages = ["geneicl"]                   # eval/ (the manuscript reproduction) is not part of the package
 
 [tool.setuptools.package-data]
-# seed 0 of each checkpoint family, 25 MB each (all seeds: in the repository; PyPI caps a file at 100 MB)
-geneicl = ["checkpoints/C20RFbal_s0.pt", "checkpoints/R20RFs20Yv_s0.pt", "checkpoints/trm_segmented8_s0.pt"]
+# the default checkpoints and v1.0.0, 15-17 MB each (the rest: in the repository; PyPI caps a file at 100 MB)
+geneicl = ["checkpoints/GeneICL_clf_0.pt", "checkpoints/GeneICL_reg_0.pt", "checkpoints/trm_segmented8_s0.pt"]
