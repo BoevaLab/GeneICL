@@ -103,6 +103,15 @@ def _macro_f1(y, pred, K):
     return float(np.mean(f1))
 
 
+def _class_scale(P, y, K):
+    """Per-class multipliers m maximizing the macro-F1 of argmax(P * m): coordinate ascent over a log grid."""
+    m = np.ones(K)
+    for c in list(range(K)) * 3:                                     # current value first: kept on ties
+        m[c] = max([m[c], *np.exp(np.linspace(-1.5, 1.5, 31))],
+                   key=lambda g: _macro_f1(y, (P * np.r_[m[:c], g, m[c + 1:]]).argmax(1), K))
+    return m
+
+
 def _r2(y, pred):
     """Coefficient of determination; 1 for a perfect fit, 0 for a constant target that is missed, NaN for < 2 rows."""
     if len(y) < 2:
@@ -204,7 +213,7 @@ class Runner:
         if self.inference == "fast":                                 # GeneICL-Fast: no inner CV
             cands = cands[:1]
         cfgs = self._configs(Xtr.shape[1])
-        sc = self._inner_f1(cfgs, cands, Xtr, y_int, K) if len(cfgs) > 1 or len(cands) > 1 else None
+        sc, oof, iv = self._inner_f1(cfgs, cands, Xtr, y_int, K) if len(cfgs) > 1 or len(cands) > 1 else (None,) * 3
         if sc is None:                                               # nothing to choose, or every inner fold lost a class
             cfg = cfgs[0] if len(cfgs) == 1 else self._views
             return self._decode(cands[0], cfg, Xtr, y_int, Xte, K), classes
@@ -212,19 +221,21 @@ class Runner:
         s = sc[np.arange(len(cfgs)), best]
         w = np.exp((s - s.max()) / (SOFT_C / np.sqrt(len(y_int))))
         P = sum(wi * self._decode(cands[b], cfg, Xtr, y_int, Xte, K) for wi, b, cfg in zip(w, best, cfgs))
-        return P / w.sum(), classes
+        P = P * _class_scale(sum(wi * oof[i, b] for i, (wi, b) in enumerate(zip(w, best))), y_int[iv], K)
+        return P / P.sum(1, keepdims=True), classes
 
     def _inner_f1(self, cfgs, cands, Xtr, y_int, K):
         """(configurations, read-outs) mean macro-F1 over stratified CV folds of the support (None: no fold kept every
-        class). Picks how to read the frozen model; no parameters are fitted."""
+        class), the out-of-fold probabilities and their support rows. Picks how to read the frozen model."""
         n_splits = int(max(2, min(3, np.bincount(y_int).min())))
-        score = []
+        score, oof, iv = [], [], []
         for itr, iva in _stratified_kfold(y_int, n_splits):
             if len(np.unique(y_int[itr])) < K:                       # this inner fold lost a class
                 continue
-            score.append([[_macro_f1(y_int[iva], self._decode(c, cfg, Xtr[itr], y_int[itr], Xtr[iva], K).argmax(1), K)
-                           for c in cands] for cfg in cfgs])
-        return np.mean(score, 0) if score else None
+            oof.append([[self._decode(c, cfg, Xtr[itr], y_int[itr], Xtr[iva], K) for c in cands] for cfg in cfgs])
+            score.append([[_macro_f1(y_int[iva], p.argmax(1), K) for p in r] for r in oof[-1]])
+            iv.append(iva)
+        return (np.mean(score, 0), np.concatenate(oof, 2), np.concatenate(iv)) if score else (None,) * 3
 
     def _native(self, Xtr, y_int, Xte, K, view):
         """K-way read-out of support labels 0..K-1 -> (n_test, K) probabilities."""
